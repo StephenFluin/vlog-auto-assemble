@@ -4,6 +4,7 @@
   "description": "Build a ready-to-edit Kdenlive project for a vlog day from staged camera + phone footage",
   "type": "module",
   "private": true,
+  "license": "GPL-3.0-or-later",
   "bin": {
     "vlog-assemble": "bin/vlog-assemble"
   },

@@ -133,3 +133,12 @@ npm install                    # dev tools only (typescript, types)
 ln -s "$PWD/bin/vlog-assemble" ~/bin/vlog-assemble
 npm test && npm run typecheck
 ```
+
+## License
+
+Copyright © 2026 Stephen Fluin
+
+This program is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. It comes with no warranty. See [LICENSE](LICENSE) for the full text.
