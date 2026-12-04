@@ -1,14 +1,19 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Clip } from './discover.ts';
 import { framesToClock, framesToTimecode } from './time.ts';
-import { mltResults } from './loudness.ts';
+import { mltResults, normalisedPeakDb } from './loudness.ts';
+import type { Mastering } from './config.ts';
+import { needsProxy, EXTERNAL_PROXY_PARAMS, PROXY_MIN_WIDTH, PROXY_PARAMS, PROXY_WIDTH } from './proxies.ts';
 
 /**
  * Generates a Kdenlive (26.08 / MLT 7.4x) project that mirrors the structure of the
  * daily vlog projects: 4K60, three audio + three video tracks, every clip on A1/V1
  * in chronological order (audio/video grouped), the date title at the start of V2
  * and the "Thanks!" outro ending at the end of the timeline. Camera clips get a
- * pre-analysed two-pass loudness normalisation effect on their audio.
+ * pre-analysed two-pass loudness normalisation effect on their audio, preceded by a
+ * high-pass when the audio is mostly wind or road rumble and followed by a limiter
+ * when the normalisation gain would push their peaks past the ceiling. Timelapses
+ * (clips without audio) are sped up to a fixed length.
  *
  * Only properties Kdenlive needs to load the document are written; Kdenlive probes
  * the media itself on open and fills in the rest (and generates/reuses proxies).
@@ -21,8 +26,14 @@ export interface ProjectOptions {
   root: string;
   titles: boolean;
   /** Normalisation effect for clips that carry a loudness measurement. */
-  loudness?: { target: number; effectId: string } | null;
+  loudness?: { target: number; effectId: string; ceiling?: number | null } | null;
+  /** Steep high-pass, expander + compressor on A1 audio clips and a master limiter on the sequence. */
+  mastering?: Mastering | null;
+  /** Speed-up for clips without audio. */
+  timelapse?: Timelapse;
 }
+
+export type Timelapse = { targetSec: number } | null | undefined;
 
 const FPS = 60;
 const WIDTH = 3840;
@@ -33,12 +44,6 @@ const HEIGHT = 2160;
 const TRACK_A1 = 2;
 const TRACK_V1 = 3;
 
-// Matches the projects' kdenlive:docproperties.proxyminsize.
-const PROXY_MIN_WIDTH = 1000;
-
-export function needsProxy(c: Clip): boolean {
-  return c.hasVideo && (c.width ?? 0) > PROXY_MIN_WIDTH;
-}
 
 const DATE_TITLE_FRAMES = 300; // 5s
 const THANKS_TITLE_FRAMES = 420; // 7s
@@ -57,15 +62,88 @@ function props(p: Props, indent: string): string {
   return p.map(([k, v]) => `${indent}<property name="${esc(k)}">${esc(String(v))}</property>`).join('\n');
 }
 
+// Peak ceiling when the loudness config doesn't set one (e.g. a config.json written before it existed).
+const DEFAULT_CEILING_DB = -1;
+
+const dbToLinear = (db: number) => Number((10 ** (db / 20)).toFixed(4));
+const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
+
+/**
+ * Kdenlive's "High-pass" as a 2-pole Butterworth, the filter ffmpeg's `highpass=f=<cutoff>`
+ * is (which the rumble measurement uses). The width has to be written: without one Kdenlive
+ * fills in its own default on load, 707 Hz wide, which at these cutoffs is a much broader
+ * cut (-8 dB at 300 Hz for an 80 Hz cutoff). It is given in Hz (Q = cutoff / width) because
+ * a Q of 0.707 is below the range of Kdenlive's width slider.
+ */
+function highpassProps(cutoffHz: number): Props {
+  return [
+    ['mlt_service', 'avfilter.highpass'],
+    ['kdenlive_id', 'avfilter.highpass'],
+    ['av.f', cutoffHz],
+    ['av.t', 'h'],
+    ['av.w', Number((cutoffHz / Math.SQRT1_2).toFixed(3))],
+    ['av.p', 2],
+    ['kdenlive:collapsed', 0],
+  ];
+}
+
+/** Master limiter as a sequence-level (master) effect. */
+function masterLimiterXml(m: Mastering | null | undefined, nextFilter: () => string): string {
+  if (!m?.limiter) return '';
+  const p: Props = [
+    ['mlt_service', 'avfilter.alimiter'],
+    ['kdenlive_id', 'avfilter.alimiter'],
+    ['av.level_in', dbToLinear(m.limiter.gainDb)],
+    ['av.limit', dbToLinear(m.limiter.ceilingDb)],
+    ['av.attack', 5],
+    ['av.release', 50],
+    ['av.level', 0],
+    ['kdenlive:collapsed', 0],
+  ];
+  return `\n  <filter id="${nextFilter()}">\n${props(p, '   ')}\n  </filter>`;
+}
+
+/** The ceiling (dBFS) this clip's normalised audio must be limited to, if it would exceed it. */
+export function limiterCeiling(c: Clip, loudness: ProjectOptions['loudness']): number | undefined {
+  const ceiling = loudness?.ceiling === undefined ? DEFAULT_CEILING_DB : loudness.ceiling;
+  if (!loudness || ceiling === null || !c.loudness) return undefined;
+  return normalisedPeakDb(c.loudness, loudness.target) > ceiling ? ceiling : undefined;
+}
+
 export function clipFrames(c: Clip): number {
   // Floor so the timeline never references a frame past the end of the media.
   return Math.max(1, Math.floor(c.durationSec * FPS));
 }
 
+/** Frames a timelapse (a clip with no audio that runs longer than the target) is sped up to. */
+export function timelapseFrames(c: Clip, timelapse: Timelapse): number | undefined {
+  if (!timelapse || c.hasAudio || !c.hasVideo) return undefined;
+  const target = Math.round(timelapse.targetSec * FPS);
+  return target >= 1 && clipFrames(c) > target ? target : undefined;
+}
+
+/** Frames the clip takes up on the timeline. */
+export function timelineFrames(c: Clip, timelapse: Timelapse): number {
+  return timelapseFrames(c, timelapse) ?? clipFrames(c);
+}
+
+/**
+ * Speed that plays `sourceFrames` in `targetFrames`. MLT derives the sped-up length as
+ * source length / speed, truncated or rounded depending on the code path, and its own
+ * count of the source can differ from ours by a frame; aiming a quarter frame over the
+ * target keeps the result on `targetFrames` either way.
+ */
+export function timelapseSpeed(sourceFrames: number, targetFrames: number): number {
+  return Number((sourceFrames / (targetFrames + 0.25)).toFixed(6));
+}
+
 interface BinClip {
   clip: Clip;
   kdenliveId: number;
+  /** Length of the source. */
   frames: number;
+  /** Length on the timeline; shorter than `frames` for a sped-up timelapse. */
+  timelineFrames: number;
   controlUuid: string;
 }
 
@@ -85,6 +163,52 @@ function chainXml(id: string, b: BinClip, extra: Props): string {
     ...extra,
   ];
   return ` <chain id="${id}" out="${b.frames - 1}">\n${props(p, '  ')}\n </chain>`;
+}
+
+/** The V1 half of a sped-up clip, the way Kdenlive saves a clip with a speed change. */
+function timewarpXml(id: string, b: BinClip): string {
+  const speed = timelapseSpeed(b.frames, b.timelineFrames);
+  const p: Props = [
+    ['length', b.timelineFrames],
+    ['eof', 'pause'],
+    ['resource', `${speed}:${b.clip.path}`],
+    ['mlt_service', 'timewarp'],
+    ['warp_speed', speed],
+    ['warp_resource', b.clip.path],
+    ['warp_pitch', 0],
+    ['seekable', 1],
+    ['kdenlive:id', b.kdenliveId],
+    ['kdenlive:control_uuid', b.controlUuid],
+    ['set.test_audio', 1],
+    ['set.test_image', 0],
+  ];
+  return ` <producer id="${id}" in="0" out="${b.timelineFrames - 1}">\n${props(p, '  ')}\n </producer>`;
+}
+
+/**
+ * Points bin and timeline chains at proxies that already exist (source path -> proxy path),
+ * the way Kdenlive saves a proxied clip. Kdenlive then loads the proxy directly; leaving it to
+ * `_replaceproxy` makes it swap the proxy in right after load, which discards the clip's
+ * pending thumbnail jobs, so the timeline shows no thumbnails.
+ */
+export function linkProxies(xml: string, proxies: Map<string, string>): string {
+  if (!proxies.size) return xml;
+  const byResource = new Map([...proxies].map(([source, proxy]) => [esc(source), esc(proxy)]));
+  // Chains, and the timewarp producers of sped-up clips (resource "<speed>:<path>").
+  return xml.replace(/<(chain|producer) [^>]*>[\s\S]*?\n <\/\1>/g, (chain, tag: string) => {
+    const m = /\n(\s*)<property name="resource">((?:[\d.]+:)?)([^<]*)<\/property>/.exec(chain);
+    const proxy = m && byResource.get(m[3]);
+    if (!m || !proxy) return chain;
+    const [line, indent, speed, source] = m;
+    return chain
+      .replace(line, `\n${indent}<property name="resource">${speed}${proxy}</property>`)
+      .replace(`<property name="warp_resource">${source}</property>`, `<property name="warp_resource">${proxy}</property>`)
+      .replace(/\n\s*<property name="_replaceproxy">1<\/property>/, '')
+      .replace(
+        new RegExp(`\\n </${tag}>$`),
+        `\n${indent}<property name="kdenlive:proxy">${proxy}</property>\n${indent}<property name="kdenlive:originalurl">${source}</property>\n </${tag}>`,
+      );
+  });
 }
 
 // Must be a concrete installed family (the one the hand-made projects use). A generic alias like
@@ -177,9 +301,10 @@ export function buildProject(opts: ProjectOptions): string {
     clip,
     kdenliveId: nextKid++,
     frames: clipFrames(clip),
+    timelineFrames: timelineFrames(clip, opts.timelapse),
     controlUuid: uuid(),
   }));
-  const contentFrames = bin.reduce((n, b) => n + b.frames, 0);
+  const contentFrames = bin.reduce((n, b) => n + b.timelineFrames, 0);
 
   const titles: Title[] = [];
   if (opts.titles) {
@@ -251,36 +376,106 @@ ${props(
     const entries: string[] = [];
     for (const b of bin) {
       if (!b.clip.hasAudio) {
-        entries.push(`\n  <blank length="${b.frames}"/>`);
+        entries.push(`\n  <blank length="${b.timelineFrames}"/>`);
         continue;
       }
       const id = `chain${chainN++}`;
       out.push(chainXml(id, b, [['set.test_audio', 0], ['set.test_image', 1]]));
-      let effect = '';
+      // Effect stack, in processing order: high-passes, normalize (+ peak limiter),
+      // then the mastering expander and compressor.
+      const stack: Props[] = [];
+      const m = opts.mastering;
+      if (opts.loudness && b.clip.loudness && b.clip.rumble) {
+        // First, so the normalize analysis (measured after it) still holds.
+        stack.push(highpassProps(b.clip.rumble.cutoffHz));
+      }
+      if (m && m.highpassHz > 0) {
+        // Speech high-pass. It removes very little loudness from speech, so the
+        // normalize analysis (measured without it) still holds closely.
+        for (let i = 0; i < Math.max(1, m.highpassStages); i++) stack.push(highpassProps(m.highpassHz));
+      }
       if (opts.loudness && b.clip.loudness) {
         // Kdenlive's "Normalize 2 pass" effect with its analysis pass already filled in.
-        const p: Props = [
+        stack.push([
           ['program', opts.loudness.target],
           ['mlt_service', 'loudness'],
           ['kdenlive_id', opts.loudness.effectId],
           ['results', mltResults(b.clip.loudness)],
           ['filterjob', ''],
           ['kdenlive:collapsed', 0],
-        ];
-        effect = `\n   <property name="kdenlive:activeeffect">0</property>\n   <filter id="${nextFilter()}">\n${props(p, '    ')}\n   </filter>`;
+        ]);
+        const ceiling = limiterCeiling(b.clip, opts.loudness);
+        if (ceiling !== undefined) {
+          // ffmpeg's lookahead limiter (Kdenlive's "Limiter") after the gain, catching only the peaks.
+          stack.push([
+            ['mlt_service', 'avfilter.alimiter'],
+            ['kdenlive_id', 'avfilter.alimiter'],
+            ['av.limit', (10 ** (ceiling / 20)).toFixed(2)],
+            ['av.attack', 5],
+            ['av.release', 50],
+            // ffmpeg defaults to auto-levelling the output up to 0 dBFS, which would undo the ceiling.
+            ['av.level', 0],
+            ['kdenlive:collapsed', 0],
+          ]);
+        }
       }
+      // Both dynamics effects are LADSPA plugins: Kdenlive excludes ffmpeg's agate and
+      // acompressor (its "crashing avfilters" list), so a project that uses them opens with
+      // a "Clip Problems" dialog that removes them. Values are kept inside the ranges of
+      // Kdenlive's sliders, so what the effect panel shows is what plays.
+      if (m?.expander) {
+        // Kdenlive's "Gate" with a shallow range: pauses drop by `rangeDb` instead of being cut.
+        const e = m.expander;
+        stack.push([
+          ['mlt_service', 'ladspa.1410'],
+          ['kdenlive_id', 'ladspa.1410'],
+          ['0', 33.599], // key filters wide open: the gate listens to the whole signal
+          ['1', 23520],
+          ['2', clamp(e.thresholdDb, -70, 20)],
+          ['3', 10], // attack, ms
+          ['4', 150], // hold, ms
+          ['5', 250], // decay, ms
+          ['6', clamp(e.rangeDb, -90, 0)],
+          ['7', 0], // output the gated signal
+          ['wetness', 1],
+          ['kdenlive:collapsed', 0],
+        ]);
+      }
+      if (m?.compressor) {
+        // "SC4" in Kdenlive's effect list.
+        const c = m.compressor;
+        stack.push([
+          ['mlt_service', 'ladspa.1882'],
+          ['kdenlive_id', 'ladspa.1882'],
+          ['0', 0], // RMS (not peak) level detection
+          ['1', clamp(c.attackMs, 1.5, 400)],
+          ['2', clamp(c.releaseMs, 2, 800)],
+          ['3', clamp(c.thresholdDb, -30, 0)],
+          ['4', clamp(c.ratio, 1, 20)],
+          ['5', 4.5], // knee radius, dB
+          ['6', clamp(c.makeupDb, 0, 24)],
+          ['wetness', 1],
+          ['kdenlive:collapsed', 0],
+        ]);
+      }
+      const effect = stack.length
+        ? '\n   <property name="kdenlive:activeeffect">0</property>' +
+          stack.map((p) => `\n   <filter id="${nextFilter()}">\n${props(p, '    ')}\n   </filter>`).join('')
+        : '';
       entries.push(`\n  <entry in="0" out="${b.frames - 1}" producer="${id}">\n   <property name="kdenlive:id">${b.kdenliveId}</property>${effect}\n  </entry>`);
     }
     out.push(trackTractor(2, true, entries.join(''), true));
   }
 
-  // V1: video halves.
+  // V1: video halves; timelapses as sped-up (timewarp) producers.
   {
     const entries: string[] = [];
+    let warpN = 0;
     for (const b of bin) {
-      const id = `chain${chainN++}`;
-      out.push(chainXml(id, b, [['set.test_audio', 1], ['set.test_image', 0]]));
-      entries.push(`\n  <entry in="0" out="${b.frames - 1}" producer="${id}">\n   <property name="kdenlive:id">${b.kdenliveId}</property>\n  </entry>`);
+      const warped = b.timelineFrames !== b.frames;
+      const id = warped ? `timewarp${warpN++}` : `chain${chainN++}`;
+      out.push(warped ? timewarpXml(id, b) : chainXml(id, b, [['set.test_audio', 1], ['set.test_image', 0]]));
+      entries.push(`\n  <entry in="0" out="${b.timelineFrames - 1}" producer="${id}">\n   <property name="kdenlive:id">${b.kdenliveId}</property>\n  </entry>`);
     }
     out.push(trackTractor(3, false, entries.join(''), true));
   }
@@ -337,7 +532,7 @@ ${props(
         type: 'AVSplit',
       });
     }
-    pos += b.frames;
+    pos += b.timelineFrames;
   }
 
   const seqProps: Props = [
@@ -405,7 +600,7 @@ ${props(
 ${props(seqProps, '  ')}
   <track producer="producer0"/>
 ${[0, 1, 2, 3, 4, 5].map((n) => `  <track producer="tractor${n}"/>`).join('\n')}
-${transitions.join('\n')}
+${transitions.join('\n')}${masterLimiterXml(opts.mastering, nextFilter)}
  </tractor>`);
 
   // Bin copies of every clip.
@@ -415,7 +610,8 @@ ${transitions.join('\n')}
     binIds.push(id);
     // Opening a project doesn't auto-proxy existing bin clips; this flag makes Kdenlive's
     // Bin::checkMissingProxies() queue them right after load (the same path its document
-    // checker uses to recreate missing proxies). Existing cache files and GoPro .LRVs are reused.
+    // checker uses to recreate missing proxies). Clips whose proxy already exists are
+    // switched over to it by linkProxies() instead.
     out.push(chainXml(id, b, needsProxy(b.clip) ? [['_replaceproxy', 1]] : []));
   }
 
@@ -428,7 +624,7 @@ ${transitions.join('\n')}
     ['kdenlive:docproperties.enableTimelineZone', 0],
     ['kdenlive:docproperties.enableexternalproxy', 1],
     ['kdenlive:docproperties.enableproxy', 1],
-    ['kdenlive:docproperties.externalproxyparams', './;GL;.LRV;./;GX;.MP4;./;GP;.LRV;./;GP;.MP4;./;GOPR;.LRV;./;GOPR;.MP4;./;GL;.LRV;./;GH;.MP4'],
+    ['kdenlive:docproperties.externalproxyparams', EXTERNAL_PROXY_PARAMS],
     ['kdenlive:docproperties.generateimageproxy', 0],
     ['kdenlive:docproperties.generateproxy', 1],
     ['kdenlive:docproperties.kdenliveversion', '26.08.2'],
@@ -440,8 +636,8 @@ ${transitions.join('\n')}
     ['kdenlive:docproperties.proxyimageminsize', 2000],
     ['kdenlive:docproperties.proxyimagesize', 800],
     ['kdenlive:docproperties.proxyminsize', PROXY_MIN_WIDTH],
-    ['kdenlive:docproperties.proxyparams', '-fps_mode cfr -vf yadif,scale=%width:-2 -qscale 3 -c:v mjpeg -c:a pcm_s16le'],
-    ['kdenlive:docproperties.proxyresize', 640],
+    ['kdenlive:docproperties.proxyparams', PROXY_PARAMS],
+    ['kdenlive:docproperties.proxyresize', PROXY_WIDTH],
     ['kdenlive:docproperties.seekOffset', 18000],
     ['kdenlive:docproperties.uuid', docUuid],
     ['kdenlive:docproperties.version', '1.1'],

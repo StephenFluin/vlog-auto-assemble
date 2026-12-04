@@ -2,10 +2,10 @@ import { readdir, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join, extname, basename } from 'node:path';
 import type { Config } from './config.ts';
-import { dayWindow, inWindow, parsePixelFilename, parseCreationTime, type DayWindow } from './time.ts';
+import { dayWindow, inWindow, parsePixelFilename, parseObsFilename, parseCreationTime, type DayWindow } from './time.ts';
 import { probe } from './probe.ts';
 import { kdenliveFileHash } from './hash.ts';
-import { measureLoudness, isSilent, type Loudness } from './loudness.ts';
+import { measureLoudness, measureLoudnessWithHighpass, isSilent, type Loudness } from './loudness.ts';
 
 const VIDEO_EXTS = new Set(['.mp4', '.mov', '.m4v', '.mkv', '.nut', '.mts', '.m2ts', '.avi', '.webm']);
 
@@ -28,6 +28,8 @@ export interface Clip {
   hash: string;
   /** Set when the clip's audio should get the two-pass normalisation effect. */
   loudness?: Loudness;
+  /** Set when the clip's audio is mostly low rumble and gets a high-pass before normalisation. */
+  rumble?: { cutoffHz: number; dropLu: number };
 }
 
 export interface Discovery {
@@ -42,6 +44,7 @@ export function detectDevice(name: string): string {
   if (/^(G[XHL]\d{6}|GOPR\d+|GP\d{6})/i.test(name)) return 'GoPro';
   if (/^(VID|LRV)_\d{8}_\d{6}_\d{2}_\d{3}/i.test(name)) return 'Insta360';
   if (/^DJI_/i.test(name)) return 'DJI';
+  if (/^obs-\d{4}-\d{2}-\d{2} /i.test(name)) return 'OBS';
   return 'Other';
 }
 
@@ -126,7 +129,9 @@ export async function inspectClip(path: string, config: Config, warnings: string
   // Pixel: filename is the UTC start time (the .nut creation_time is the *end* time).
   // Cameras (R5, GoPro, Insta360): container creation_time is the UTC start time.
   // Last resort: mtime, which is unreliable (FAT cards store local time as if UTC).
-  let start = device === 'Pixel' ? parsePixelFilename(name) : undefined;
+  // OBS: filename is the local start time (its MKV muxer writes no creation_time).
+  let start =
+    device === 'Pixel' ? parsePixelFilename(name) : device === 'OBS' ? parseObsFilename(name) : undefined;
   let timeSource: TimeSource = 'filename';
   if (!start) {
     start = parseCreationTime(info.creationTime);
@@ -141,13 +146,26 @@ export async function inspectClip(path: string, config: Config, warnings: string
   if (offset) start = new Date(start.getTime() + offset * 1000);
 
   let loudness: Loudness | undefined;
+  let rumble: Clip['rumble'];
   if (config.loudness && info.hasAudio && config.loudness.extensions.includes(extname(name).toLowerCase())) {
     try {
-      loudness = await measureLoudness(path, config.ffmpeg);
+      if (config.rumble) {
+        const { raw, highpassed } = await measureLoudnessWithHighpass(path, config.rumble.cutoffHz, config.ffmpeg);
+        loudness = raw;
+        const dropLu = raw && highpassed && !isSilent(raw) && !isSilent(highpassed) ? raw.integrated - highpassed.integrated : 0;
+        if (dropLu >= config.rumble.minDropLu) {
+          // Normalise what's left after the high-pass, since that's what the effect will see.
+          loudness = highpassed;
+          rumble = { cutoffHz: config.rumble.cutoffHz, dropLu };
+        }
+      } else {
+        loudness = await measureLoudness(path, config.ffmpeg);
+      }
       if (!loudness) warnings.push(`Could not measure loudness of ${name}; not normalised`);
       else if (isSilent(loudness)) {
         warnings.push(`${name} is silent; not normalised`);
         loudness = undefined;
+        rumble = undefined;
       }
     } catch (e) {
       warnings.push(`Loudness analysis failed for ${name}; not normalised (${(e as Error).message.split('\n')[0]})`);
@@ -170,6 +188,7 @@ export async function inspectClip(path: string, config: Config, warnings: string
     size,
     hash,
     loudness,
+    rumble,
   };
 }
 

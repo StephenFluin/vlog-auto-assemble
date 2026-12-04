@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { dayWindow, inWindow, parsePixelFilename, parseCreationTime, framesToClock, framesToTimecode, addDays } from '../src/time.ts';
+import { dayWindow, inWindow, parsePixelFilename, parseObsFilename, parseCreationTime, framesToClock, framesToTimecode, addDays } from '../src/time.ts';
 
 test('pixel filenames are UTC start times with milliseconds', () => {
   assert.equal(parsePixelFilename('PXL_20261010_124722740.nut')?.toISOString(), '2026-10-10T12:47:22.740Z');
@@ -41,4 +41,13 @@ test('frame formatting matches Kdenlive', () => {
   assert.equal(framesToClock(20092, 60), '00:05:34.867');
   assert.equal(framesToTimecode(300, 60), '00:00:05:00');
   assert.equal(framesToTimecode(419, 60), '00:00:06:59');
+});
+
+test('parseObsFilename reads the local start time and ignores renamed suffixes', () => {
+  assert.deepEqual(parseObsFilename('obs-2026-11-30 16-00-50.mkv'), new Date(2026, 10, 30, 16, 0, 50));
+  assert.deepEqual(
+    parseObsFilename('obs-2026-11-30 16-00-50 testing chroma key audio sync.mkv'),
+    new Date(2026, 10, 30, 16, 0, 50),
+  );
+  assert.equal(parseObsFilename('PXL_20261010_124722740.nut'), undefined);
 });

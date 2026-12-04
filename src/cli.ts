@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
 import { existsSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { loadConfig, configPath, type Config } from './config.ts';
 import { discover, nextUnassembledDate } from './discover.ts';
-import { buildProject, clipFrames } from './kdenlive.ts';
+import { buildProject, limiterCeiling, linkProxies, timelapseFrames, timelineFrames } from './kdenlive.ts';
+import { defaultProxyDir, existingProxies, planProxies, proxyLogPath, renderInBackground } from './proxies.ts';
 import { addDays, isIsoDate, localDate, framesToClock } from './time.ts';
 
 const HELP = `Usage: vlog-assemble [date] [options]
@@ -20,8 +21,9 @@ Options:
   -n, --dry-run        Print the clip list without writing anything
   -f, --force          Overwrite an existing project file
       --no-titles      Skip the date title and "Thanks!" outro
+      --no-proxies     Don't pre-render proxies in the background
       --effect-id ID   Kdenlive effect id for loudness normalisation
-                       (default: "Normalize 2 pass -16"; use "loudness" for the built-in)
+                       (default: "loudness", the built-in "Normalize (2 pass)")
   -h, --help           Show this help
 
 Config: ${configPath()}
@@ -61,6 +63,7 @@ async function main() {
       force: { type: 'boolean', short: 'f' },
       'no-titles': { type: 'boolean' },
       'effect-id': { type: 'string' },
+      'no-proxies': { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -70,6 +73,7 @@ async function main() {
   }
   const config = loadConfig();
   if (values['no-titles']) config.titles = false;
+  if (values['no-proxies']) config.proxies = null;
   if (values['effect-id'] !== undefined && config.loudness) config.loudness = { ...config.loudness, effectId: values['effect-id'] };
 
   const outDirFor = (date: string) => values['out-dir'] ?? projectsDirFor(config, date);
@@ -92,24 +96,38 @@ async function main() {
 
   let pos = 0;
   for (const c of clips) {
-    const frames = clipFrames(c);
+    const frames = timelineFrames(c, config.timelapse);
+    const lapse = timelapseFrames(c, config.timelapse);
     const src = c.timeSource === 'mtime' ? '  [mtime!]' : '';
     console.log(
-      `  ${framesToClock(pos, 60).slice(0, 8)}  ${fmtLocal(c.start)}  ${c.device.padEnd(9)} ${c.name.padEnd(40)} ${c.durationSec.toFixed(1).padStart(6)}s${c.hasAudio ? '' : '  (no audio)'}${c.loudness ? `  ${c.loudness.integrated.toFixed(1)} LUFS -> ${config.loudness?.target}` : ''}${src}`,
+      `  ${framesToClock(pos, 60).slice(0, 8)}  ${fmtLocal(c.start)}  ${c.device.padEnd(9)} ${c.name.padEnd(40)} ${c.durationSec.toFixed(1).padStart(6)}s${c.hasAudio ? '' : '  (no audio)'}${c.loudness ? `  ${c.loudness.integrated.toFixed(1)} LUFS -> ${config.loudness?.target}` : ''}${c.rumble ? ` +highpass (rumble ${c.rumble.dropLu.toFixed(1)} LU)` : ''}${limiterCeiling(c, config.loudness) !== undefined ? ' +limiter' : ''}${lapse ? `  timelapse -> ${(lapse / 60).toFixed(1)}s` : ''}${src}`,
     );
     pos += frames;
   }
   const byDevice = Map.groupBy(clips, (c) => c.device);
   console.log(`\n${clips.length} clips, ${framesToClock(pos, 60)} total: ${[...byDevice].map(([d, cs]) => `${cs.length} ${d}`).join(', ')}`);
   for (const w of warnings) console.warn(`warning: ${w}`);
+  if (config.proxies) console.log(`${planProxies(clips, config.proxies.dir).length} proxies to render`);
 
   if (values['dry-run']) return;
   if (clips.length === 0) throw new Error('No clips found; not writing a project.');
   if (existsSync(outPath) && !values.force) throw new Error(`${outPath} already exists (use --force to overwrite)`);
 
   await mkdir(outDir, { recursive: true });
-  await writeFile(outPath, buildProject({ date, clips, root: resolve(outDir), titles: config.titles, loudness: config.loudness }));
+  const project = buildProject({ date, clips, root: resolve(outDir), titles: config.titles, loudness: config.loudness, timelapse: config.timelapse, mastering: config.mastering });
+  await writeFile(outPath, linkProxies(project, existingProxies(clips, config.proxies?.dir ?? defaultProxyDir())));
   console.log(`\nWrote ${outPath}`);
+
+  if (config.proxies) {
+    const jobs = planProxies(clips, config.proxies.dir);
+    if (jobs.length) {
+      const logPath = proxyLogPath(date);
+      await renderInBackground(jobs, config.proxies, config.ffmpeg, logPath, { path: outPath, mtimeMs: (await stat(outPath)).mtimeMs });
+      console.log(`Rendering ${jobs.length} proxies in the background and linking them into the project when done (open it before then and Kdenlive makes the rest itself). Progress: ${logPath}`);
+    } else {
+      console.log('All proxies already exist.');
+    }
+  }
 }
 
 main().catch((e) => {

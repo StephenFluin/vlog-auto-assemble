@@ -52,6 +52,21 @@ export function parsePixelFilename(name: string): Date | undefined {
   return Number.isNaN(t.getTime()) ? undefined : t;
 }
 
+const OBS_RE = /^obs-(\d{4})-(\d{2})-(\d{2}) (\d{2})-(\d{2})-(\d{2})/i;
+
+/**
+ * OBS filenames (FilenameFormatting "obs-%CCYY-%MM-%DD %hh-%mm-%ss") encode the recording
+ * *start* time in the recording machine's local time zone. OBS's MKV muxer writes no
+ * creation_time, so this is the only reliable timestamp. Trailing text (renames) is ignored.
+ */
+export function parseObsFilename(name: string): Date | undefined {
+  const m = OBS_RE.exec(name);
+  if (!m) return undefined;
+  const [, y, mo, d, h, mi, s] = m.map(Number);
+  const t = new Date(y, mo - 1, d, h, mi, s);
+  return Number.isNaN(t.getTime()) ? undefined : t;
+}
+
 /** Parse ffprobe's creation_time (e.g. 2026-10-10T16:03:49.000000Z). */
 export function parseCreationTime(s: string | undefined): Date | undefined {
   if (!s) return undefined;
